@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Android CAN sniffer (listen-only)</title>
+<link rel="icon" href="data:,">
+<!--
+  Dedicated Android-first CAN sniffer: select a CANable over WebUSB, capture
+  every raw frame at 250 kbit/s in listen-only mode into one downloadable
+  log, and see at a glance that frames are arriving.
+
+  All frame handling is in worker.js + capture-core.js. This page receives
+  only throttled stats snapshots (~2/sec) and updates text nodes. There is
+  deliberately no log element here and no per-frame DOM or console work:
+  on a ride, per-frame UI updates are exactly what stalls the USB reads.
+
+  Serve the repository root (the worker fetches modules from ../../):
+      python3 -m http.server 8090 --bind 127.0.0.1
+  then open http://127.0.0.1:8090/tools/android-sniffer/ in Chrome/Edge
+  (WebUSB needs a secure context: https or localhost), with a USB-OTG cable.
+-->
+<style>
+  :root {
+    --bg: #0f141b; --panel: #18202b; --panel2: #1f2a38; --text: #f2f6fb; --muted: #9db0c3;
+    --border: #2c3a4b; --green: #16a34a; --green-bg: #14532d; --amber: #f59e0b;
+    --amber-bg: #713f12; --red-bg: #7f1d1d; --red: #f87171; --blue: #2563eb; --grey-bg: #334155;
+    --accent: #2563eb;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font: 16px/1.35 system-ui, sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: 10px 12px 12px; }
+  h1 { font-size: 19px; margin: 2px 0 2px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 6px; }
+
+  #status {
+    border-radius: 10px; padding: 10px 8px; text-align: center;
+    font-size: clamp(30px, 9vw, 42px); font-weight: 800; letter-spacing: .02em;
+    background: var(--grey-bg); color: #fff; line-height: 1.1;
+  }
+  #status.receiving { background: var(--green-bg); }
+  #status.noframes { background: var(--amber-bg); }
+  #status.error, #status.stale { background: var(--red-bg); }
+  #status.sim { background: #4c1d95; }
+  #statusSub { text-align: center; color: var(--muted); font-size: 13px; margin: 3px 0 6px; min-height: 17px; }
+
+  .banner { border-radius: 8px; padding: 7px 10px; margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+  .banner[hidden] { display: none; }
+  #simBanner { background: #4c1d95; color: #fff; }
+  #listenBanner { background: var(--red-bg); color: #fff; }
+  #wakeBanner { background: var(--amber-bg); color: #fff; }
+  #wakeBanner button { margin-left: 8px; min-height: 36px; }
+  #saveBanner { background: var(--panel2); border: 1px solid var(--border); color: var(--text); font-weight: 700; }
+  #saveBanner.saved { border-color: var(--green); color: #86efac; }
+  #saveBanner.unsaved { border-color: var(--amber); color: #fde68a; }
+
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin: 0 0 6px; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 4px 7px; min-width: 0; }
+  .stat b { display: block; font-size: 19px; line-height: 1.25; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; margin: 0 0 6px; }
+  .panel .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  #lastFrame { font: 16px/1.35 ui-monospace, Consolas, monospace; word-break: break-all; min-height: 22px; }
+  #topIds { font: 13px/1.4 ui-monospace, Consolas, monospace; word-break: break-all; }
+  #lastError { color: #fca5a5; font-size: 13px; word-break: break-word; }
+  #lastError:empty { display: none; }
+  #devInfo { color: var(--muted); font-size: 13px; margin: 0 0 6px; word-break: break-word; }
+
+  .controls { display: grid; gap: 7px; margin-top: 2px; }
+  button {
+    font: inherit; font-size: 19px; font-weight: 700; min-height: 58px; width: 100%;
+    border-radius: 10px; border: 1px solid var(--accent); background: var(--accent); color: #fff;
+    cursor: pointer; padding: 10px;
+  }
+  button.secondary { background: transparent; color: #93c5fd; }
+  button.danger { background: transparent; border-color: var(--red); color: var(--red); }
+  button:disabled { opacity: .38; cursor: default; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row2 button { font-size: 16px; min-height: 50px; }
+  #btnDownload { font-size: 22px; min-height: 64px; background: var(--green); border-color: var(--green); }
+  .note { color: var(--muted); font-size: 12.5px; margin: 8px 2px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Android CAN sniffer</h1>
+  <p class="sub">Listen-only &middot; 250 kbit/s &middot; every frame saved, no filtering</p>
+
+  <div id="simBanner" class="banner" hidden>SIMULATION — no adapter connected, nothing can be transmitted. This is not a live capture.</div>
+  <div id="listenBanner" class="banner" hidden>WARNING: adapter does not confirm listen-only mode — it may acknowledge frames on the bus. Capture was not started.</div>
+  <div id="wakeBanner" class="banner" hidden><span id="wakeText">Screen wake lock lost.</span><button id="btnWake" type="button">Keep screen on</button></div>
+
+  <div id="status">READY</div>
+  <div id="statusSub"></div>
+
+  <div id="saveBanner" class="banner">No capture yet</div>
+
+  <div class="stats">
+    <div class="stat"><b id="sElapsed">0:00</b><span>elapsed</span></div>
+    <div class="stat"><b id="sFrames">0</b><span>frames</span></div>
+    <div class="stat"><b id="sFps">0</b><span>fps now</span></div>
+    <div class="stat"><b id="sAvgFps">0</b><span>fps avg</span></div>
+    <div class="stat"><b id="sAge">—</b><span>last age</span></div>
+    <div class="stat"><b id="sUnique">0</b><span>unique IDs</span></div>
+    <div class="stat"><b id="sErrors">0</b><span>err CAN+USB</span></div>
+    <div class="stat"><b id="sMalformed">0</b><span>malformed</span></div>
+    <div class="stat"><b id="sBuffered">0</b><span>buffered KiB</span></div>
+    <div class="stat"><b id="sTorqueGaps">0</b><span>tq seq gaps</span></div>
+    <div class="stat"><b id="sTorqueMissing">0</b><span>tq missing*</span></div>
+    <div class="stat"><b id="sEcho">0</b><span>echo</span></div>
+  </div>
+
+  <div class="panel">
+    <div class="label">Last frame</div>
+    <div id="lastFrame">—</div>
+    <div class="label" style="margin-top:4px">Top IDs</div>
+    <div id="topIds">—</div>
+  </div>
+  <div id="lastError" class="panel" style="padding:8px 10px"></div>
+
+  <p id="devInfo">No adapter selected.</p>
+
+  <div class="controls">
+    <button id="btnSelect" type="button">Select adapter</button>
+    <div class="row2">
+      <button id="btnStart" type="button">▶ Start capture</button>
+      <button id="btnStop" type="button" class="danger" disabled>■ Stop</button>
+    </div>
+    <button id="btnDownload" type="button" disabled>⬇ Download log</button>
+    <div class="row2">
+      <button id="btnSim" type="button" class="secondary">Simulation (no USB)</button>
+      <button id="btnDiscard" type="button" class="secondary" disabled>Discard capture</button>
+    </div>
+  </div>
+
+  <p class="note" id="envNote"></p>
+  <p class="note">Keep this page on screen while capturing (see README). The capture lives in
+    memory until you download it — if the page or phone is killed first, it is lost.</p>
+  <p class="note">*tq = torque-sensor counter (81F83100 byte 3) gaps / estimated missing frames — a dropped-frame diagnostic only.</p>
+</main>
+
+<script>
+'use strict';
+
+// This page never sees individual frames. The worker posts a stats snapshot
+// every 500 ms while capturing; everything below only runs on those
+// snapshots (plus the 250 ms watchdog tick, which touches only the status
+// banner). No per-frame DOM, no per-frame console output.
+
+const $ = (id) => document.getElementById(id);
+const USB_FILTERS = [
+    { vendorId: 0x1D50, productId: 0x606F },
+    { vendorId: 0x1209, productId: 0x606F },
+    { vendorId: 0x1CD2, productId: 0x606F },
+    { vendorId: 0x16D0, productId: 0x10B8 },
+];
+const hasUsb = 'usb' in navigator && !!window.isSecureContext;
+
+let worker = null;
+let device = null;
+let lastStats = null;
+let lastStatsAtMs = 0;
+let workerReady = false;
+let cachedText = null; // downloaded-once log text, held for repeat downloads
+let cachedFilename = null;
+let savedStartMs = null;
+let trackedStartMs = null;
+let pendingDownload = false;
+let wakeLock = null;
+let wakeLost = false;
+let wakeUnsupported = !('wakeLock' in navigator);
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function fmtDuration(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return h ? `${h}:${pad2(m)}:${pad2(s)}` : `${m}:${pad2(s)}`;
+}
+function fmtNum(n) { return Math.round(n || 0).toLocaleString('en-GB'); }
+function esc(t) { return String(t); } // only ever used via textContent
+
+function isSavedFor(stats) {
+    return !!stats && savedStartMs === stats.startedAtWallMs && stats.frameCount > 0
+        && cachedText !== null;
+}
+function hasUnsavedCapture() {
+    return !!(lastStats && lastStats.hasCapture && !isSavedFor(lastStats));
+}
+function confirmDiscardUnsaved(action) {
+    if (!hasUnsavedCapture()) return true;
+    return confirm(`Unsaved capture (${fmtNum(lastStats.frameCount)} frames) exists in memory and will be lost. ${action} anyway?`);
+}
+
+// --- status -------------------------------------------------------------------
+function currentAgeSec(nowMs) {
+    if (!lastStats || lastStats.lastFrameAgeSec === null || lastStats.lastFrameAgeSec === undefined) return null;
+    return lastStats.lastFrameAgeSec + Math.max(0, (nowMs - lastStatsAtMs) / 1000);
+}
+function renderStatus() {
+    const el = $('status');
+    const sub = $('statusSub');
+    const s = lastStats;
+    const now = Date.now();
+    const capturing = !!(s && s.capturing);
+    const stale = capturing && (now - lastStatsAtMs > 2000);
+    const age = currentAgeSec(now);
+    let text = 'READY', cls = '', subText = '';
+    if (stale) {
+        text = 'STALE — WORKER NOT REPORTING'; cls = 'stale';
+        subText = 'Stats stopped arriving. Capture may have stalled; keep the screen on and check the adapter.';
+    } else if (s && (s.state === 'error' || s.fatalError)) {
+        text = 'ERROR'; cls = 'error';
+        subText = s.fatalError || 'Capture failed — buffered frames can still be downloaded.';
+    } else if (capturing) {
+        if (!s.frameCount || age === null || age > 3) {
+            text = 'NO FRAMES'; cls = 'noframes';
+            subText = 'Capturing, but no frames in the last 3 s — check adapter, OTG and the bike bus.';
+        } else {
+            text = 'RECEIVING'; cls = 'receiving';
+            subText = 'Frames arriving.';
+        }
+    } else if (s && s.state === 'stopped') {
+        text = 'READY'; cls = 'receiving';
+        subText = isSavedFor(s) ? 'Capture stopped and saved.' : 'Capture stopped — download it before starting a new one.';
+    } else {
+        subText = hasUsb ? 'Select the adapter, then Start.' : 'WebUSB unavailable here — simulation still works.';
+    }
+    if (s && s.sim && (capturing || s.state === 'starting')) {
+        text = `SIM · ${text}`;
+        if (!stale && cls !== 'error') subText = 'Simulation only — no USB.';
+        if (cls !== 'error') cls = 'sim';
+    }
+    el.className = cls;
+    el.textContent = text;
+    sub.textContent = subText;
+    $('simBanner').hidden = !(s && s.sim && (capturing || s.state === 'stopped' || s.state === 'starting'));
+    const listenBad = !!(s && (s.listenOnlyConfirmed === false || /listen-only/i.test(s.fatalError || '')));
+    $('listenBanner').hidden = !listenBad;
+}
+
+// --- wake lock ------------------------------------------------------------------
+function renderWake() {
+    const capturing = !!(lastStats && lastStats.capturing);
+    const show = capturing && (wakeLost || wakeUnsupported);
+    $('wakeBanner').hidden = !show;
+    if (show) {
+        $('wakeText').textContent = wakeUnsupported
+            ? 'Screen Wake Lock is not available in this browser — keep the screen on manually. If you lock the phone, capture may pause or stop; it is not guaranteed to continue.'
+            : 'Screen wake lock lost — the screen may sleep and capture may pause. Tap “Keep screen on”. If you manually lock the phone, capture is not guaranteed to continue.';
+    }
+}
+async function ensureWakeLock() {
+    if (wakeUnsupported || wakeLock) { renderWake(); return; }
+    try {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLost = false;
+        wakeLock.addEventListener('release', () => {
+            wakeLock = null;
+            if (lastStats && lastStats.capturing) { wakeLost = true; renderWake(); ensureWakeLock(); }
+        });
+    } catch (e) {
+        wakeLost = true;
+    }
+    renderWake();
+}
+function releaseWakeLock() {
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    wakeLost = false;
+    renderWake();
+}
+$('btnWake').onclick = () => { ensureWakeLock(); };
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && lastStats && lastStats.capturing && !wakeLock) ensureWakeLock();
+    renderWake();
+});
+
+// --- stats rendering (worker snapshots only, ~2/sec while capturing) ------------
+// --- watchdog (250 ms): status banner only, no stats rewrite --------------------
+function renderStats(s) {
+    $('sElapsed').textContent = fmtDuration(s.elapsedSec);
+    $('sFrames').textContent = fmtNum(s.frameCount);
+    $('sFps').textContent = fmtNum(s.currentFps);
+    $('sAvgFps').textContent = fmtNum(s.avgFps);
+    const age = currentAgeSec(Date.now());
+    $('sAge').textContent = age === null ? '—' : (age < 10 ? age.toFixed(1) + ' s' : Math.round(age) + ' s');
+    $('sUnique').textContent = fmtNum(s.uniqueIdCount);
+    $('sErrors').textContent = fmtNum((s.canErrorCount || 0) + (s.errorCount || 0));
+    $('sMalformed').textContent = fmtNum(s.malformedCount);
+    $('sBuffered').textContent = fmtNum(Math.round((s.bufferedBytes || 0) / 1024));
+    $('sTorqueGaps').textContent = fmtNum(s.torqueSeqGaps);
+    $('sTorqueMissing').textContent = fmtNum(s.torqueMissingFrames);
+    $('sEcho').textContent = fmtNum(s.echoCount);
+    $('lastFrame').textContent = s.lastFrame
+        ? `${s.lastFrame.idHex}  DLC:${s.lastFrame.dlc}  Data:${s.lastFrame.dataHex || '(none)'}`
+        : '—';
+    $('topIds').textContent = (s.topIds && s.topIds.length)
+        ? s.topIds.map((t) => `${t.id} ×${fmtNum(t.count)}`).join('  ·  ')
+        : '—';
+    $('lastError').textContent = s.lastError || '';
+    if (s.adapterInfo) $('devInfo').textContent = `Adapter: ${esc(s.adapterInfo)}`;
+
+    const banner = $('saveBanner');
+    if (!s.hasCapture) {
+        banner.textContent = 'No capture yet';
+        banner.className = 'banner';
+    } else if (isSavedFor(s)) {
+        banner.textContent = `Saved ✓ ${cachedFilename || ''} (${fmtNum(s.frameCount)} frames)`;
+        banner.className = 'banner saved';
+    } else if (s.capturing) {
+        banner.textContent = `● Recording — unsaved, in memory (${fmtNum(s.frameCount)} frames)`;
+        banner.className = 'banner unsaved';
+    } else {
+        banner.textContent = `⚠ Unsaved capture in memory (${fmtNum(s.frameCount)} frames) — download it now`;
+        banner.className = 'banner unsaved';
+    }
+    updateButtons();
+    renderWake();
+}
+function updateButtons() {
+    const s = lastStats;
+    const capturing = !!(s && s.capturing);
+    const retained = !!(s && s.hasCapture && !capturing);
+    $('btnSelect').disabled = !hasUsb || capturing;
+    $('btnStart').disabled = !workerReady || !device || capturing || (s && s.state === 'starting');
+    $('btnSim').disabled = !workerReady || capturing || (s && s.state === 'starting');
+    $('btnStop').disabled = !capturing;
+    $('btnDownload').disabled = !workerReady || capturing || !retained;
+    $('btnDiscard').disabled = !workerReady || capturing || !(s && s.hasCapture);
+}
+setInterval(() => {
+    if (lastStats && lastStats.capturing) renderStatus();
+}, 250);
+
+// --- worker ---------------------------------------------------------------------
+function showDevice(d) {
+    device = d;
+    $('devInfo').textContent = d
+        ? `${d.productName || '?'} by ${d.manufacturerName || '?'}, serial ${d.serialNumber || '?'} (${d.vendorId.toString(16).padStart(4, '0')}:${d.productId.toString(16).padStart(4, '0')})`
+        : 'No adapter selected.';
+    updateButtons();
+}
+function downloadNow() {
+    if (cachedText === null) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([cachedText], { type: 'text/plain' }));
+    a.download = cachedFilename || 'android-sniff.log';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    savedStartMs = lastStats ? lastStats.startedAtWallMs : null;
+    renderStatus();
+    if (lastStats) renderStats(lastStats);
+}
+
+worker = new Worker('worker.js');
+worker.onmessage = (e) => {
+    const m = e.data || {};
+    switch (m.type) {
+    case 'ready':
+        workerReady = true;
+        updateButtons();
+        break;
+    case 'devices':
+        if (m.count && !device) {
+            // An adapter allowed in an earlier visit: name it, but the user
+            // still presses Select/Start explicitly (Start needs the grant).
+            $('devInfo').textContent = `${m.count} adapter(s) already allowed — press Select adapter or Start.`;
+        }
+        break;
+    case 'stats': {
+        const s = m.stats;
+        const wasCapturing = !!(lastStats && lastStats.capturing);
+        lastStats = s;
+        lastStatsAtMs = Date.now();
+        if (trackedStartMs === null) trackedStartMs = s.startedAtWallMs;
+        else if (s.startedAtWallMs !== trackedStartMs) {
+            // A new/reset capture in the worker: forget any saved copy.
+            trackedStartMs = s.startedAtWallMs;
+            cachedText = null;
+            cachedFilename = null;
+            savedStartMs = null;
+            pendingDownload = false;
+        }
+        renderStats(s);
+        renderStatus();
+        if (wasCapturing && !s.capturing) releaseWakeLock();
+        break;
+    }
+    case 'log':
+        cachedText = m.text;
+        cachedFilename = m.filename;
+        savedStartMs = lastStats ? lastStats.startedAtWallMs : null;
+        if (pendingDownload) {
+            pendingDownload = false;
+            downloadNow();
+        }
+        break;
+    }
+};
+worker.onerror = (e) => {
+    if (lastStats) {
+        lastStats = { ...lastStats, state: 'error', capturing: false, fatalError: `Worker error: ${e.message || 'unknown'} — buffered capture is lost if the worker died.` };
+        renderStatus();
+        updateButtons();
+    }
+};
+worker.postMessage({ type: 'ping' });
+
+// --- controls -------------------------------------------------------------------
+$('envNote').textContent = !window.isSecureContext
+    ? 'Not a secure context: WebUSB needs https or http://localhost (Chrome/Edge on Android).'
+    : !('usb' in navigator)
+        ? 'WebUSB is not available in this browser — use Chrome or Edge. Simulation still works.'
+        : 'Android: Chrome/Edge + USB-OTG cable. Keep the page on screen while capturing.';
+
+if (hasUsb) {
+    navigator.usb.getDevices().then((list) => {
+        const d = list.find((x) => USB_FILTERS.some((f) => f.vendorId === x.vendorId && f.productId === x.productId));
+        if (d) showDevice(d);
+    }).catch(() => {});
+    navigator.usb.addEventListener('disconnect', (e) => {
+        if (device && e.device === device) {
+            device = null;
+            $('devInfo').textContent = 'Adapter unplugged. Re-select it to capture again; any buffered capture above can still be downloaded.';
+            updateButtons();
+        }
+    });
+} else {
+    $('btnSelect').disabled = true;
+}
+
+$('btnSelect').onclick = async () => {
+    try {
+        showDevice(await navigator.usb.requestDevice({ filters: USB_FILTERS }));
+        worker.postMessage({ type: 'refresh' }); // worker picks the grant up via getDevices()
+    } catch (e) {
+        if (e.name === 'NotFoundError' && /no device selected/i.test(e.message || '')) return; // chooser cancelled
+        $('devInfo').textContent = `Could not select adapter: ${e.name}: ${e.message} — check site USB permissions (lock icon) and open the page directly in Chrome/Edge, not in-app.`;
+    }
+};
+
+$('btnStart').onclick = async () => {
+    if (!device) { $('devInfo').textContent = 'Select the adapter first.'; return; }
+    if (!confirmDiscardUnsaved('Starting a new capture will discard it')) return;
+    worker.postMessage({ type: 'start', sim: false });
+    ensureWakeLock();
+};
+$('btnSim').onclick = () => {
+    if (!confirmDiscardUnsaved('Starting the simulation will discard it')) return;
+    worker.postMessage({ type: 'start', sim: true });
+    ensureWakeLock();
+};
+$('btnStop').onclick = () => {
+    worker.postMessage({ type: 'stop' });
+    releaseWakeLock();
+};
+$('btnDownload').onclick = () => {
+    if (cachedText !== null) { downloadNow(); return; }
+    pendingDownload = true;
+    worker.postMessage({ type: 'prepareDownload' });
+};
+$('btnDiscard').onclick = () => {
+    if (hasUnsavedCapture() && !confirm(`Discard the unsaved capture (${fmtNum(lastStats.frameCount)} frames)? This cannot be undone.`)) return;
+    cachedText = null;
+    cachedFilename = null;
+    savedStartMs = null;
+    pendingDownload = false;
+    worker.postMessage({ type: 'discard' });
+    releaseWakeLock();
+};
+
+addEventListener('beforeunload', (e) => {
+    if (hasUnsavedCapture()) {
+        e.preventDefault();
+        e.returnValue = '';
+    }
+});
+
+updateButtons();
+renderStatus();
+</script>
+</body>
+</html>

@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bafang sniff visualizer</title>
+<!--
+  Visualizer for sniffer logs (logs/sniff, written by sniffer.js / sniffer-cli.js).
+  Decoding lives in sniff-parser.js and follows bafang-parser.js / canbus.js.
+
+  Serve the repository root and open this page (so "Load example" can fetch
+  ../../logs/sniff):
+      python3 -m http.server 8090 --bind 127.0.0.1
+      http://127.0.0.1:8090/tools/sniff-visualizer/
+  Opening the file directly also works — drag & drop a log instead.
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5f6b7a; --border: #d9dee5;
+    --accent: #2563eb; --ok: #15803d; --warn: #b45309; --bad: #b91c1c; --code: #eef1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --panel: #1a1f27; --text: #e4e8ee; --muted: #9aa5b4; --border: #2f3642;
+      --accent: #60a5fa; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; --code: #232a35;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 16px; display: grid; gap: 14px; }
+  h1 { font-size: 20px; margin: 4px 0 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  section { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  p, .hint { color: var(--muted); }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--accent);
+           background: var(--accent); color: #fff; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { background: var(--code); border: 1px solid var(--border); border-radius: 999px;
+          padding: 2px 10px; font-size: 12.5px; white-space: nowrap; }
+  .chip b { font-variant-numeric: tabular-nums; }
+  #dropzone { border: 2px dashed var(--border); border-radius: 8px; padding: 18px; text-align: center; }
+  body.dragging #dropzone { border-color: var(--accent); }
+  #warnings { display: none; border-color: var(--warn); }
+  #warnings.visible { display: block; }
+  #warnings li { margin: 4px 0; }
+  #warnings code { background: var(--code); padding: 0 4px; border-radius: 3px; }
+  .chart-panel canvas { display: block; width: 100%; cursor: crosshair; touch-action: none; }
+  .panel-head { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin-bottom: 6px; }
+  .panel-head h2 { margin: 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: 5px; }
+  .legend button { background: var(--code); color: var(--text); border: 1px solid var(--border);
+                   border-radius: 999px; padding: 1px 9px; font-size: 12.5px; }
+  .legend button.off { opacity: .4; text-decoration: line-through; }
+  .legend .swatch { display: inline-block; width: 10px; height: 3px; vertical-align: middle;
+                    margin-right: 5px; border-radius: 2px; }
+  .empty-msg { color: var(--muted); border: 1px dashed var(--border); border-radius: 6px; padding: 14px; }
+  #readout { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline;
+             position: sticky; top: 0; z-index: 2; }
+  #readout .t { font-weight: 700; font-variant-numeric: tabular-nums; }
+  #readout .val { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #readout .age { color: var(--muted); font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border-bottom: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .sev-error { color: var(--bad); font-weight: 700; }
+  .sev-warn { color: var(--warn); font-weight: 700; }
+  .table-wrap { overflow-x: auto; }
+  input[type="number"] { width: 72px; font: inherit; padding: 4px 6px; border-radius: 6px;
+                         border: 1px solid var(--border); background: var(--panel); color: var(--text); }
+  .small { font-size: 12.5px; }
+  code { font-size: 12.5px; }
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>Bafang sniff visualizer</h1>
+    <p>Plots a sniffer log (<code>logs/sniff</code>) over time: torque-sensor vs
+       controller-reported torque, cadence, temperatures, speed/electrical,
+       display state, and error codes. Drag on a chart to zoom to a selection,
+       scroll to zoom around the cursor, double-click to reset. Click a legend
+       chip to toggle a series.</p>
+  </div>
+
+  <section id="dropzone">
+    <div class="row" style="justify-content:center">
+      <label>Sniff log file:
+        <input type="file" id="fileInput" accept=".log,.txt,.csv,text/plain">
+      </label>
+      <button id="loadExample" class="secondary">Load example (logs/sniff)</button>
+      <span id="loadStatus" class="hint small"></span>
+    </div>
+    <p class="hint small" style="margin:8px 0 0">…or drag &amp; drop a log file anywhere on this page.</p>
+  </section>
+
+  <section id="warnings"><h2>What is (not) in this log</h2><ul id="warningList" style="margin:0"></ul></section>
+
+  <section>
+    <div class="row">
+      <span id="summary" class="hint">No log loaded.</span>
+      <button id="zoomReset" class="secondary" disabled>Zoom: full</button>
+      <button id="exportCsv" class="secondary" disabled>Export decoded CSV</button>
+      <label class="small">Torque zero-load offset (mV):
+        <input type="number" id="zeroMv" value="750" step="10">
+        <span class="hint">(dashed line; default from logger.js)</span>
+      </label>
+    </div>
+  </section>
+
+  <section id="readout" aria-live="off"><span class="t" id="cursorT">—</span><span id="cursorVals" class="hint">Move the pointer over a chart.</span></section>
+
+  <div id="panels" style="display:grid;gap:14px"></div>
+
+  <section id="eventsSection" hidden>
+    <h2>Events</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Time</th><th>Severity</th><th>Event</th><th>Detail</th><th></th></tr></thead>
+      <tbody id="eventsBody"></tbody>
+    </table></div>
+  </section>
+
+  <section id="statsSection" hidden>
+    <h2>Series statistics (whole log)</h2>
+    <div class="table-wrap"><table>
+      <thead><tr>
+        <th>Series</th><th class="num">Unit</th><th class="num">Points</th><th class="num">Expanded*</th>
+        <th class="num">Min</th><th class="num">Max</th><th class="num">Mean</th>
+        <th class="num">Median period</th><th class="num">First → last</th>
+      </tr></thead>
+      <tbody id="statsBody"></tbody>
+    </table></div>
+    <p class="hint small">*Expanded counts repeated frames collapsed by the sniffer
+      (<code>(Repeated N times)</code> lines). The plotted point is at the END of a
+      repeat run; its exact start is not in the log.</p>
+  </section>
+
+  <section>
+    <h2>Notes &amp; caveats</h2>
+    <ul class="small" style="color:var(--muted);margin:0;padding-left:18px">
+      <li>Both log dialects are accepted: the sniffer format
+          (<code>[time] [INFO] &lt;µs&gt; ID:… DLC:… Data:…</code>) and the Android
+          <code>can-trace</code> format (<code>&lt;elapsed_s&gt; RX|TX &lt;id&gt; [dlc] &lt;data&gt;</code>,
+          TX lines excluded from decoding). Decoding follows
+          <code>bafang-parser.js</code>/<code>canbus.js</code>: torque sensor
+          <code>31/00</code> (LE16 mV + cadence byte), controller realtime0 <code>32/00</code>
+          (torque bytes 4–5), realtime1 <code>32/01</code> (temps = byte−40, 0xFF invalid),
+          battery <code>34/01</code> (temp = byte−40), errors <code>60/07</code> ASCII pairs.</li>
+      <li>The sniffer filters <code>82F83200</code>–<code>82F8320B</code> by default
+          (<code>sniffer.js</code>), which removes controller-reported torque, speed and the
+          controller/motor temperatures from a capture. Capture them with
+          <code>node sniffer-cli.js --include-controller-realtime</code>, or move
+          <code>82F83200</code>/<code>82F83201</code> to the OFF list in the web UI sniffer tab.</li>
+      <li>Error codes (<code>60/07</code>) only appear on the bus when something reads them;
+          a listen-only sniff may contain none even if the display showed an error.
+          Absence here is not proof that no error occurred.</li>
+      <li><code>82F83000</code> (controller <code>30/00</code>) byte0 increments by 1 every
+          ~10 s in both example logs while real temperatures stay flat — a tick/uptime
+          counter, charted raw in the Display panel, <b>not</b> a temperature.</li>
+      <li>Display assist is charted as the <b>raw</b> byte1 code; the existing assist-level
+          map calls code 6 “walk”, which does not fit the example log (code 6 while pedalling
+          at ~90 rpm), so decoded labels are only shown as a hint in the cursor readout.</li>
+      <li>Selected-log timestamps are relative seconds from the first frame (the adapter
+          clock’s absolute epoch differs from the bracketed local times in the log).</li>
+    </ul>
+  </section>
+</main>
+
+<script src="sniff-parser.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const P = window.SniffParser;
+
+const SERIES_COLORS = {
+    torque_sensor_mv: "#2563eb", torque_controller_mv: "#dc2626", torque_diff_mv: "#9333ea",
+    cadence_sensor_rpm: "#2563eb", cadence_controller_rpm: "#dc2626",
+    speed_kmh: "#2563eb",
+    temp_controller_c: "#dc2626", temp_motor_c: "#ea580c", temp_battery_c: "#2563eb",
+    temp_ctrl3000_raw: "#6b7280",
+    voltage_controller_v: "#2563eb", voltage_battery_v: "#0ea5e9",
+    current_controller_a: "#dc2626", current_battery_a: "#f59e0b",
+    power_controller_w: "#9333ea", soc_pct: "#6b7280",
+    single_trip_km: "#2563eb", remaining_distance_km: "#6b7280",
+    assist_code_raw: "#2563eb", assist_levels: "#9333ea", light_on: "#f59e0b",
+    trip_active: "#16a34a", controller_state: "#dc2626",
+    odo_km: "#2563eb", record_odo_km: "#9333ea",
+};
+const DASHED = new Set(["torque_diff_mv", "temp_ctrl3000_raw"]);
+
+const PANELS = [
+    { id: "torque", title: "Torque", height: 280, always: true, baseline: true,
+      series: ["torque_sensor_mv", "torque_controller_mv", "torque_diff_mv"] },
+    { id: "cadence", title: "Cadence", height: 150,
+      series: ["cadence_sensor_rpm", "cadence_controller_rpm"] },
+    { id: "temp", title: "Temperatures", height: 170,
+      series: ["temp_controller_c", "temp_motor_c", "temp_battery_c"] },
+    { id: "speed", title: "Speed / voltage / current", height: 150,
+      series: ["speed_kmh", "voltage_controller_v", "voltage_battery_v",
+               "current_controller_a", "current_battery_a"] },
+    { id: "display", title: "Display & controller state", height: 150,
+      series: ["assist_code_raw", "assist_levels", "light_on", "trip_active", "controller_state", "temp_ctrl3000_raw"] },
+    { id: "odo", title: "Odometer", height: 130, series: ["odo_km", "record_odo_km"] },
+    { id: "errors", title: "Error codes", height: 120, always: true, custom: "errors",
+      series: [] },
+];
+
+let ds = null;                 // SniffParser.analyze() result
+let view = { start: 0, end: 1 };
+let cursorT = null;
+const hidden = new Set();
+const panelEls = [];           // {panel, canvas, ctx, w, h, plot}
+let dragSel = null;            // {panel, x0, x1} while dragging a selection
+
+function fmtT(t) {
+    const span = view.end - view.start;
+    const pad = (n, l = 2) => String(n).padStart(l, "0");
+    if (span >= 3600 || t >= 3600)
+        return `${Math.floor(t / 3600)}:${pad(Math.floor(t / 60) % 60)}:${pad(Math.floor(t) % 60)}`;
+    if (span >= 600 || t >= 600)
+        return `${pad(Math.floor(t / 60))}:${pad(Math.floor(t) % 60)}`;
+    return span < 20 ? t.toFixed(1) : String(Math.floor(t));
+}
+function fmtDur(s) {
+    if (s < 90) return `${s.toFixed(1)} s`;
+    if (s < 5400) return `${Math.floor(s / 60)}:${String(Math.floor(s) % 60).padStart(2, "0")} min`;
+    return `${(s / 3600).toFixed(2)} h`;
+}
+function fmtVal(v, unit) {
+    if (v === null || v === undefined) return "—";
+    let s;
+    if (Number.isInteger(v)) s = String(v);
+    else if (Math.abs(v) >= 100) s = v.toFixed(0);
+    else s = v.toFixed(2).replace(/0$/, "");
+    return unit ? `${s} ${unit}` : s;
+}
+function lowerBound(pts, t) {
+    let lo = 0, hi = pts.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pts[mid].t < t) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+function valueAt(series, t) {
+    // Last point at or before t.
+    const i = lowerBound(series.points, t + 1e-9) - 1;
+    if (i < 0) return null;
+    return { v: series.points[i].v, age: t - series.points[i].t };
+}
+function visibleSeries(panel) {
+    return panel.series.filter((k) => ds.series[k].points.length && !hidden.has(k));
+}
+
+// ---------- rendering ----------
+function setupCanvas(canvas, height) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.height = height + "px";
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h: height };
+}
+
+function niceTicks(start, end, target = 8) {
+    const span = Math.max(end - start, 1e-9);
+    const rawStep = span / target;
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    let step = mag;
+    for (const f of [1, 2, 5, 10]) {
+        if (mag * f >= rawStep) { step = mag * f; break; }
+    }
+    const ticks = [];
+    for (let t = Math.ceil(start / step) * step; t <= end + 1e-9; t += step)
+        ticks.push(t);
+    return ticks;
+}
+
+function drawPanel(entry, redrawOnly) {
+    const { panel } = entry;
+    if (!ds) return;
+    const { ctx, w, h } = entry;
+    const padL = 64, padR = 12, padT = 12, padB = 24;
+    const plotW = Math.max(w - padL - padR, 10), plotH = Math.max(h - padT - padB, 10);
+    entry.plot = { padL, padR, padT, padB, plotW, plotH };
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.fillStyle = "#888";
+    ctx.strokeStyle = "rgba(140,150,165,0.35)";
+    ctx.lineWidth = 1;
+
+    const x = (t) => padL + ((t - view.start) / (view.end - view.start)) * plotW;
+
+    // Error bands behind everything.
+    for (const e of ds.events) {
+        if (e.type !== "error_code" || e.tEnd < view.start || e.tStart > view.end) continue;
+        const x0 = x(Math.max(e.tStart, view.start)), x1 = x(Math.min(e.tEnd, view.end));
+        ctx.fillStyle = "rgba(220,38,38,0.10)";
+        ctx.fillRect(x0, padT, Math.max(x1 - x0, 1), plotH);
+        if (x1 - x0 > 34) {
+            ctx.fillStyle = "#dc2626";
+            ctx.fillText(`E${e.code}`, x0 + 3, padT + 11);
+        }
+    }
+
+    // X grid + labels.
+    ctx.fillStyle = "#888";
+    for (const t of niceTicks(view.start, view.end)) {
+        const px = x(t);
+        ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, padT + plotH); ctx.stroke();
+        ctx.fillText(fmtT(t), px - 6, padT + plotH + 16);
+    }
+
+    if (panel.custom === "errors") {
+        drawErrors(entry, { x, padT, plotW, plotH });
+        drawCursor(entry);
+        return;
+    }
+
+    const keys = visibleSeries(panel);
+    // Y range from visible points (plus the point just before the view for steps).
+    let ymin = Infinity, ymax = -Infinity;
+    const slices = [];
+    for (const k of keys) {
+        const s = ds.series[k];
+        const i0 = Math.max(lowerBound(s.points, view.start) - 1, 0);
+        const i1 = lowerBound(s.points, view.end + 1e-9);
+        slices.push({ k, s, i0, i1 });
+        for (let i = i0; i < i1; i++) {
+            const v = s.points[i].v;
+            if (v < ymin) ymin = v;
+            if (v > ymax) ymax = v;
+        }
+    }
+    if (ymin === Infinity) {
+        ctx.fillText("no visible data in this range", padL + 8, padT + 20);
+        drawCursor(entry);
+        return;
+    }
+    if (ymin === ymax) { ymin -= 1; ymax += 1; }
+    const ypad = (ymax - ymin) * 0.08;
+    ymin -= ypad; ymax += ypad;
+    const y = (v) => padT + (1 - (v - ymin) / (ymax - ymin)) * plotH;
+
+    ctx.fillStyle = "#888";
+    for (let i = 0; i <= 4; i++) {
+        const v = ymin + (ymax - ymin) * (i / 4);
+        const py = y(v);
+        ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(padL + plotW, py); ctx.stroke();
+        ctx.fillText(fmtVal(v, ""), 4, py + 3);
+    }
+
+    if (panel.baseline) {
+        const zero = parseFloat($("zeroMv").value);
+        if (!isNaN(zero) && zero >= ymin && zero <= ymax) {
+            ctx.strokeStyle = "rgba(120,120,120,0.8)";
+            ctx.setLineDash([5, 4]);
+            ctx.beginPath(); ctx.moveTo(padL, y(zero)); ctx.lineTo(padL + plotW, y(zero)); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#888";
+            ctx.fillText(`zero-load ${zero} mV`, padL + plotW - 118, y(zero) - 4);
+        }
+    }
+
+    const gapBreak = Math.max((view.end - view.start) / 20, 0.25);
+    for (const { k, s, i0, i1 } of slices) {
+        const color = SERIES_COLORS[k] || "#888";
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = k.startsWith("torque") ? 1.4 : 1.2;
+        ctx.setLineDash(DASHED.has(k) ? [6, 4] : []);
+
+        if (s.kind === "step") {
+            ctx.beginPath();
+            if (i0 < i1) {
+                let prev = s.points[i0];
+                ctx.moveTo(x(Math.max(prev.t, view.start)), y(prev.v));
+                for (let i = i0 + 1; i < i1; i++) {
+                    const p = s.points[i];
+                    ctx.lineTo(x(p.t), y(prev.v));
+                    ctx.lineTo(x(p.t), y(p.v));
+                    prev = p;
+                }
+                ctx.lineTo(x(Math.min(view.end, prev.t + 0)), y(prev.v));
+                // extend last step to the right edge
+                ctx.lineTo(padL + plotW, y(prev.v));
+            }
+            ctx.stroke();
+        } else if (i1 - i0 > plotW * 2) {
+            // Dense: per-pixel min/max envelope so spikes/glitches survive.
+            const buckets = new Map();
+            for (let i = i0; i < i1; i++) {
+                const p = s.points[i];
+                const px = Math.floor(x(p.t));
+                let b = buckets.get(px);
+                if (!b) buckets.set(px, b = { min: p.v, max: p.v });
+                if (p.v < b.min) b.min = p.v;
+                if (p.v > b.max) b.max = p.v;
+            }
+            ctx.globalAlpha = 0.55;
+            ctx.beginPath();
+            for (const [px, b] of buckets) {
+                ctx.moveTo(px, y(b.min));
+                ctx.lineTo(px, y(b.max));
+            }
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+        } else {
+            ctx.beginPath();
+            let started = false;
+            let prevT = null;
+            for (let i = i0; i < i1; i++) {
+                const p = s.points[i];
+                if (!started || (prevT !== null && p.t - prevT > gapBreak)) {
+                    ctx.moveTo(x(p.t), y(p.v));
+                    started = true;
+                } else {
+                    ctx.lineTo(x(p.t), y(p.v));
+                }
+                prevT = p.t;
+            }
+            ctx.stroke();
+            // Dots at isolated points (sparse series / after gaps).
+            if (i1 - i0 <= 400) {
+                for (let i = i0; i < i1; i++) {
+                    const p = s.points[i];
+                    ctx.beginPath();
+                    ctx.arc(x(p.t), y(p.v), 2, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+        }
+        ctx.setLineDash([]);
+    }
+
+    drawCursor(entry);
+    if (dragSel && dragSel.panel === panel.id) {
+        const x0 = Math.min(dragSel.x0, dragSel.x1), x1 = Math.max(dragSel.x0, dragSel.x1);
+        ctx.fillStyle = "rgba(37,99,235,0.15)";
+        ctx.fillRect(x0, padT, x1 - x0, plotH);
+    }
+}
+
+function drawCursor(entry) {
+    const { ctx, w, h, plot } = entry;
+    if (cursorT === null || !plot || cursorT < view.start || cursorT > view.end) return;
+    const px = plot.padL + ((cursorT - view.start) / (view.end - view.start)) * plot.plotW;
+    ctx.strokeStyle = "rgba(37,99,235,0.9)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px, plot.padT);
+    ctx.lineTo(px, plot.padT + plot.plotH);
+    ctx.stroke();
+}
+
+function drawErrors(entry, { x, padT, plotW, plotH }) {
+    const { ctx } = entry;
+    const errs = ds.events.filter((e) => e.type === "error_code");
+    if (!errs.length) {
+        ctx.fillStyle = "#888";
+        ctx.fillText(
+            ds.flags.hasErrorReports
+                ? `No active error codes (${ds.errorReports.length} report(s), all clear). See Events below.`
+                : "No error-code (60/07) frames in this log — see notes below.",
+            72, padT + 20);
+        return;
+    }
+    const codes = [...new Set(errs.map((e) => e.code))].sort((a, b) => a - b);
+    const rowH = Math.min(26, plotH / Math.max(codes.length, 1));
+    errs.forEach((e, idx) => {
+        const row = codes.indexOf(e.code);
+        const x0 = x(Math.max(e.tStart, view.start)), x1 = x(Math.max(Math.min(e.tEnd, view.end), e.tStart));
+        const y0 = padT + row * rowH + 3;
+        ctx.fillStyle = idx % 2 ? "#b91c1c" : "#dc2626";
+        ctx.fillRect(x0, y0, Math.max(x1 - x0, 2), Math.max(rowH - 6, 4));
+        if (x1 - x0 > 52) {
+            ctx.fillStyle = "#fff";
+            const label = `E${e.code}${P.ERROR_DESCRIPTIONS[String(e.code)] ? " " + P.ERROR_DESCRIPTIONS[String(e.code)] : ""}`;
+            ctx.fillText(label.slice(0, Math.floor((x1 - x0) / 6)), x0 + 4, y0 + Math.max(rowH - 6, 4) - 4);
+        }
+    });
+    ctx.fillStyle = "#888";
+    codes.forEach((code, row) => {
+        ctx.fillText(`E${code}`, 30, padT + row * rowH + 15);
+    });
+}
+
+function redrawAll() {
+    for (const entry of panelEls)
+        drawPanel(entry);
+}
+
+// ---------- panels / tables ----------
+function buildPanels() {
+    const host = $("panels");
+    host.innerHTML = "";
+    panelEls.length = 0;
+    for (const panel of PANELS) {
+        const present = panel.series.filter((k) => ds.series[k].points.length);
+        if (!panel.always && !panel.custom && !present.length)
+            continue;
+        const section = document.createElement("section");
+        section.className = "chart-panel";
+        const head = document.createElement("div");
+        head.className = "panel-head";
+        const h = document.createElement("h2");
+        h.textContent = panel.title;
+        head.appendChild(h);
+        const legend = document.createElement("div");
+        legend.className = "legend";
+        for (const k of present) {
+            const s = ds.series[k];
+            const btn = document.createElement("button");
+            if (hidden.has(k)) btn.classList.add("off");
+            btn.innerHTML = `<span class="swatch" style="background:${SERIES_COLORS[k] || "#888"}"></span>${s.label}${s.unit ? ` (${s.unit})` : ""}`;
+            btn.onclick = () => {
+                hidden.has(k) ? hidden.delete(k) : hidden.add(k);
+                btn.classList.toggle("off");
+                redrawAll();
+                updateReadout();
+            };
+            legend.appendChild(btn);
+        }
+        if (panel.id === "torque" && !ds.flags.hasTorqueController) {
+            const note = document.createElement("span");
+            note.className = "hint small";
+            note.textContent = "controller-reported torque absent from this log (see warnings)";
+            legend.appendChild(note);
+        }
+        head.appendChild(legend);
+        section.appendChild(head);
+
+        if (panel.custom !== "errors" && !present.length && panel.always) {
+            const msg = document.createElement("div");
+            msg.className = "empty-msg";
+            msg.textContent = panel.id === "torque"
+                ? "No torque frames decoded in this log (expected 81F83100 sensor broadcasts and/or 82F83200 controller realtime0)."
+                : "No data.";
+            section.appendChild(msg);
+            host.appendChild(section);
+            continue;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.dataset.panel = panel.id;
+        section.appendChild(canvas);
+        host.appendChild(section);
+        attachInteractions(canvas, panel);
+        panelEls.push({ panel, canvas, ...setupCanvas(canvas, panel.height) });
+    }
+    redrawAll();
+}
+
+function buildWarningsAndSummary(fileName) {
+    const f = ds.flags;
+    const st = ds.stats;
+    $("summary").textContent =
+        `${fileName ? fileName + " — " : ""}${fmtDur(st.durationS)} · ` +
+        `${st.parsedFrames} frame lines (${st.expandedFrames} incl. repeats) · ` +
+        `${st.unparsedLines} non-frame lines ignored` +
+        (st.outOfOrderLines ? ` · ${st.outOfOrderLines} out-of-order lines sorted` : "") +
+        (st.traceFrames ? ` · Android can-trace format (${st.txFrames} TX frames excluded from decoding)` : "") +
+        (st.assembledMultiFrames ? ` · ${st.assembledMultiFrames} multi-frame reassembled` : "");
+
+    const warns = [];
+    if (!f.hasTorqueSensor)
+        warns.push("No torque-sensor frames (<code>81F83100</code>, src 1 cmd <code>31/00</code>) in this log.");
+    if (!f.hasTorqueController)
+        warns.push("<b>No controller-reported torque</b> (<code>82F83200</code>, realtime0) in this log. " +
+            "The sniffer filters <code>82F83200</code>–<code>82F8320B</code> by default — capture with " +
+            "<code>node sniffer-cli.js --include-controller-realtime</code> or move <code>82F83200</code>/<code>82F83201</code> " +
+            "to the OFF list in the web UI sniffer tab. Absence here does not mean the controller saw no torque.");
+    if (!f.hasControllerRealtime1)
+        warns.push("No controller realtime1 (<code>82F83201</code>) — hence no controller/motor temperatures, speed or controller electricals from that source (same default filter as above).");
+    if (!f.hasBatteryState)
+        warns.push("No battery-state frames (<code>34/01</code>) — no battery temperature/voltage/current from the BMS in this log.");
+    if (f.hasCtrl3000)
+        warns.push("Controller <code>30/00</code> (<code>82F83000</code>) byte0 is charted raw in the Display panel. It increments by 1 every ~10 s in both example logs (36→38; 2→50 over 501 s) while real temperatures from <code>32/01</code> stay flat — a tick/uptime counter, not a temperature.");
+    if (!f.hasErrorReports)
+        warns.push("No error-code frames (<code>60/07</code>) at all. Error codes are only on the bus when read (e.g. the app’s Controller/Display tabs poll <code>6007</code>); a passive sniff can miss errors the display showed.");
+    else if (!f.hasErrorCodes)
+        warns.push(`${ds.errorReports.length} error-code report(s) present, all clear (00).`);
+    if (st.outOfOrderLines)
+        warns.push(`${st.outOfOrderLines} log line(s) were out of chronological order (repeat summaries flushed at shutdown) — frames were sorted by timestamp; repeated-run points sit at the END of their run.`);
+
+    const box = $("warnings");
+    if (warns.length) {
+        box.classList.add("visible");
+        $("warningList").innerHTML = warns.map((w) => `<li>${w}</li>`).join("");
+    } else {
+        box.classList.remove("visible");
+        $("warningList").innerHTML = "";
+    }
+}
+
+function buildEvents() {
+    const body = $("eventsBody");
+    body.innerHTML = "";
+    $("eventsSection").hidden = !ds.events.length;
+    for (const e of ds.events) {
+        const tr = document.createElement("tr");
+        const when = e.tStart === e.tEnd ? `+${fmtT(e.tStart)} s` : `+${fmtT(e.tStart)} → +${fmtT(e.tEnd)} s`;
+        tr.innerHTML =
+            `<td class="num">${when}</td>` +
+            `<td class="${e.severity === "error" ? "sev-error" : "sev-warn"}">${e.severity}</td>` +
+            `<td>${e.title}</td><td class="hint">${e.detail}</td>`;
+        const td = document.createElement("td");
+        const btn = document.createElement("button");
+        btn.className = "secondary";
+        btn.textContent = "Show";
+        btn.onclick = () => showAround(e.tStart, e.tEnd);
+        td.appendChild(btn);
+        tr.appendChild(td);
+        body.appendChild(tr);
+    }
+}
+
+function buildStats() {
+    const body = $("statsBody");
+    body.innerHTML = "";
+    let any = false;
+    for (const s of Object.values(ds.series)) {
+        if (!s.stats) continue;
+        any = true;
+        const st = s.stats;
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+            `<td>${s.label}</td><td class="num">${s.unit}</td>` +
+            `<td class="num">${st.count}</td><td class="num">${st.expanded}</td>` +
+            `<td class="num">${fmtVal(st.min, "")}</td><td class="num">${fmtVal(st.max, "")}</td>` +
+            `<td class="num">${fmtVal(st.mean, "")}</td>` +
+            `<td class="num">${st.medianDt ? st.medianDt.toFixed(3) + " s" : "—"}</td>` +
+            `<td class="num">${fmtVal(st.first, "")} → ${fmtVal(st.last, "")}</td>`;
+        body.appendChild(tr);
+    }
+    $("statsSection").hidden = !any;
+}
+
+function showAround(t0, t1) {
+    const dur = ds.stats.durationS;
+    const span = Math.max((t1 - t0) * 1.6, Math.min(20, dur || 20));
+    view.start = Math.max(0, t0 - (span - (t1 - t0)) / 2 - (t1 - t0) / 2);
+    view.start = Math.max(0, Math.min(t0 - span * 0.1, dur - span));
+    view.end = Math.min(dur, view.start + span);
+    if (view.end - view.start < span)
+        view.start = Math.max(0, view.end - span);
+    cursorT = t0;
+    redrawAll();
+    updateReadout();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+// ---------- cursor readout ----------
+function updateReadout() {
+    if (!ds || cursorT === null) {
+        $("cursorT").textContent = "—";
+        return;
+    }
+    $("cursorT").textContent = `t = +${cursorT.toFixed(2)} s`;
+    const bits = [];
+    for (const panel of PANELS) {
+        for (const k of panel.series) {
+            const s = ds.series[k];
+            if (!s.points.length) continue;
+            const hit = valueAt(s, cursorT);
+            if (!hit) continue;
+            let txt = `<span class="val"><b>${SERIES_COLORS[k] ? "■" : ""}</b> ${s.label}: ${fmtVal(hit.v, s.unit)}</span>`;
+            if (hit.age > 0.05)
+                txt += ` <span class="age">(${hit.age.toFixed(1)} s old)</span>`;
+            if (k === "assist_code_raw") {
+                const lv = valueAt(ds.series.assist_levels, cursorT);
+                const decoded = P.decodeAssistLevel(hit.v, lv ? lv.v : null);
+                txt += ` <span class="age">(decoded: ${decoded})</span>`;
+            }
+            bits.push(txt);
+        }
+    }
+    $("cursorVals").innerHTML = bits.length ? bits.join(" · ") : "no series data at/before this time";
+}
+
+// ---------- interaction ----------
+function timeAtX(entry, offsetX) {
+    const r = entry.canvas.getBoundingClientRect();
+    const x = offsetX - r.left;
+    const { plot } = entry;
+    if (!plot) return null;
+    const frac = (x - plot.padL) / plot.plotW;
+    if (frac < 0 || frac > 1) return null;
+    return view.start + frac * (view.end - view.start);
+}
+
+function attachInteractions(canvas, panel) {
+    const entry = () => panelEls.find((e) => e.canvas === canvas);
+    let downX = null;
+    canvas.addEventListener("mousedown", (ev) => {
+        const e = entry(); if (!e) return;
+        drawPanel(e); // ensure plot geometry current
+        downX = ev.clientX;
+        dragSel = { panel: panel.id, x0: ev.clientX - canvas.getBoundingClientRect().left, x1: downX - canvas.getBoundingClientRect().left };
+    });
+    canvas.addEventListener("mousemove", (ev) => {
+        const e = entry(); if (!e || !e.plot) return;
+        const t = timeAtX(e, ev.clientX);
+        if (t === null) return;
+        cursorT = t;
+        if (dragSel && dragSel.panel === panel.id) {
+            dragSel.x1 = ev.clientX - canvas.getBoundingClientRect().left;
+            drawPanel(e);
+        } else {
+            redrawAll();
+        }
+        updateReadout();
+    });
+    canvas.addEventListener("mouseup", (ev) => {
+        const e = entry();
+        if (!e) return;
+        if (dragSel && dragSel.panel === panel.id && Math.abs(dragSel.x1 - dragSel.x0) > 8) {
+            const r = canvas.getBoundingClientRect();
+            const tA = timeAtX(e, dragSel.x0 + r.left);
+            const tB = timeAtX(e, dragSel.x1 + r.left);
+            if (tA !== null && tB !== null) {
+                view.start = Math.min(tA, tB);
+                view.end = Math.max(tA, tB);
+                if (view.end - view.start < 0.05)
+                    view.end = view.start + 0.05;
+            }
+        }
+        dragSel = null;
+        downX = null;
+        redrawAll();
+        updateReadout();
+        void ev;
+    });
+    canvas.addEventListener("wheel", (ev) => {
+        const e = entry(); if (!e || !e.plot) return;
+        ev.preventDefault();
+        const t = timeAtX(e, ev.clientX) ?? cursorT ?? ((view.start + view.end) / 2);
+        const factor = Math.exp(ev.deltaY * 0.0012);
+        const span = Math.min(Math.max((view.end - view.start) * factor, 0.05), Math.max(ds.stats.durationS, 0.05));
+        const frac = (t - view.start) / (view.end - view.start);
+        view.start = t - span * frac;
+        view.end = view.start + span;
+        if (view.start < 0) { view.start = 0; view.end = span; }
+        if (view.end > ds.stats.durationS) { view.end = ds.stats.durationS; view.start = Math.max(0, view.end - span); }
+        cursorT = t;
+        redrawAll();
+        updateReadout();
+    }, { passive: false });
+    canvas.addEventListener("dblclick", () => resetZoom());
+}
+
+function resetZoom() {
+    if (!ds) return;
+    view = { start: 0, end: Math.max(ds.stats.durationS, 0.05) };
+    redrawAll();
+}
+$("zoomReset").onclick = resetZoom;
+
+document.addEventListener("keydown", (ev) => {
+    if (!ds || cursorT === null) return;
+    if (/INPUT|TEXTAREA/.test(document.activeElement?.tagName || "")) return;
+    const step = (view.end - view.start) / (ev.shiftKey ? 200 : 50);
+    if (ev.key === "ArrowRight") { cursorT = Math.min(ds.stats.durationS, cursorT + step); }
+    else if (ev.key === "ArrowLeft") { cursorT = Math.max(0, cursorT - step); }
+    else return;
+    ev.preventDefault();
+    redrawAll();
+    updateReadout();
+});
+
+$("zeroMv").addEventListener("change", redrawAll);
+
+// ---------- load ----------
+function loadText(text, name) {
+    try {
+        ds = P.analyze(text);
+    } catch (err) {
+        $("loadStatus").textContent = `Parse failed: ${err.message}`;
+        console.error(err);
+        return;
+    }
+    $("loadStatus").textContent = name || "";
+    $("zoomReset").disabled = false;
+    $("exportCsv").disabled = false;
+    buildWarningsAndSummary(name);
+    buildPanels();
+    buildEvents();
+    buildStats();
+    view = { start: 0, end: Math.max(ds.stats.durationS, 0.05) };
+    cursorT = 0;
+    redrawAll();
+    updateReadout();
+}
+
+$("fileInput").addEventListener("change", async (ev) => {
+    const f = ev.target.files[0];
+    if (f)
+        loadText(await f.text(), f.name);
+});
+
+async function loadExample() {
+    $("loadStatus").textContent = "loading logs/sniff …";
+    try {
+        const res = await fetch("../../logs/sniff");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        loadText(await res.text(), "logs/sniff (example)");
+    } catch (err) {
+        $("loadStatus").textContent =
+            `Could not fetch logs/sniff (${err.message}). Serve the repo root over http (see page comment) or drop the file here.`;
+    }
+}
+$("loadExample").onclick = loadExample;
+
+document.addEventListener("dragover", (ev) => { ev.preventDefault(); document.body.classList.add("dragging"); });
+document.addEventListener("dragleave", () => document.body.classList.remove("dragging"));
+document.addEventListener("drop", async (ev) => {
+    ev.preventDefault();
+    document.body.classList.remove("dragging");
+    const f = ev.dataTransfer?.files?.[0];
+    if (f)
+        loadText(await f.text(), f.name);
+});
+
+$("exportCsv").onclick = () => {
+    if (!ds) return;
+    const rows = ["t_s,series,value"];
+    for (const s of Object.values(ds.series))
+        for (const p of s.points)
+            rows.push(`${p.t.toFixed(6)},${s.key},${p.v}`);
+    const blob = new Blob([rows.join("\n")], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "sniff-decoded.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+};
+
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+        if (!ds) return;
+        for (const entry of panelEls)
+            Object.assign(entry, setupCanvas(entry.canvas, entry.panel.height));
+        redrawAll();
+    }, 120);
+});
+
+if (!P) {
+    $("loadStatus").textContent = "sniff-parser.js failed to load.";
+} else {
+    loadExample();
+}
+</script>
+</body>
+</html>

@@ -41,6 +41,7 @@ After the first visit the page also opens without internet, e.g. on the bike. It
 **Good to know**
 - Only one program can use the adapter at a time: close the desktop application (and any other tab with this page) first.
 - Logs (firmware update, sniffer, ride logger) are not written to a folder, they are kept in the page. Save them with **Logs** in the bottom panel before closing or reloading the page.
+- To plot a saved sniffer log (torque sensor vs controller-reported torque, temperatures, error codes), use the [sniff visualizer](tools/sniff-visualizer/README.md): serve the repo root (`python3 -m http.server 8090 --bind 127.0.0.1`) and open `http://127.0.0.1:8090/tools/sniff-visualizer/`. Note it needs `node sniffer-cli.js --include-controller-realtime` captures (or the equivalent UI filter change) to contain controller-reported values.
 - During a firmware update keep the page on screen and the device awake and powered: do not switch tabs or apps, lock the phone or let the computer sleep until it finishes.
 - This version is newer and less tested than the desktop application. If something does not work, try the desktop application and report the problem together with the logs.
 

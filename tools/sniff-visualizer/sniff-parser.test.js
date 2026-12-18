@@ -120,8 +120,63 @@ test("raw 30/00 byte, controller state event, and sensor counter gaps", () => {
     assert.deepEqual(ds.series.temp_ctrl3000_raw.points, [{ t: 1, v: 0x24 }]);
     assert.equal(ds.sensorSeqGaps, 1);
     assert.ok(ds.events.some((e) => e.type === "sensor_seq_gap"));
-    const st = ds.events.find((e) => e.type === "controller_state");
-    assert.ok(st && st.tStart === 2 && st.tEnd === 2);
+    // State byte 3 is a known error code (Brake Fault): decoded as an error.
+    const st = ds.events.find((e) => e.type === "error_code" && e.code === 3);
+    assert.ok(st && st.tStart === 2 && st.tEnd === 2 && st.viaState === true, JSON.stringify(st));
+    assert.ok(st.title.includes("Brake Fault"));
+});
+
+test("controller-state broadcast carries error codes (no 60/07 frames needed)", () => {
+    const text = [
+        "# android-sniffer capture (listen-only raw CAN log)",
+        "# frames: 5",
+        "# can_error_frames: 2",
+        line(at(0), "82FF1200", "00"),
+        line(at(1), "82FF1200", "08"), // Error 8 — Hall sensor error
+        line(at(2), "82FF1200", "08"),
+        line(at(3), "82FF1200", "00"),
+        line(at(4), "82FF1200", "08"),
+        line(at(5), "82FF1200", "14"), // 20: no description -> generic warning
+        line(at(6), "82FF1200", "00"),
+        "# end of capture",
+    ].join("\n");
+    const ds = P.analyze(text);
+    assert.equal(ds.stats.unparsedLines, 0);
+    assert.equal(ds.stats.meta.frames, "5");
+    assert.equal(ds.stats.meta.can_error_frames, "2");
+    assert.equal(ds.flags.hasErrorReports, false);
+    assert.equal(ds.flags.hasStateErrors, true);
+    assert.equal(ds.flags.hasErrorCodes, true);
+    const errs8 = ds.events.filter((e) => e.type === "error_code" && e.code === 8);
+    assert.equal(errs8.length, 2);
+    assert.ok(errs8[0].tStart === 1 && errs8[0].tEnd === 2, JSON.stringify(errs8[0]));
+    assert.ok(errs8[1].tStart === 4 && errs8[1].tEnd === 4, JSON.stringify(errs8[1]));
+    assert.ok(errs8[0].title.includes("Hall sensor error"));
+    const st20 = ds.events.find((e) => e.type === "controller_state");
+    assert.ok(st20 && st20.title.includes("20") && st20.tStart === 5, JSON.stringify(st20));
+});
+
+test("actual unhealthy error-08 capture in logs/ (when present)", (t) => {
+    const file = path.join(__dirname, "..", "..", "logs", "unhealthy_error08_recovers.txt");
+    if (!fs.existsSync(file))
+        return t.skip("logs/unhealthy_error08_recovers.txt not present");
+    const ds = P.analyze(fs.readFileSync(file, "utf8"));
+    assert.ok(ds.stats.parsedFrames > 100000, `parsed ${ds.stats.parsedFrames}`);
+    assert.equal(ds.stats.unparsedLines, 0);
+    assert.equal(ds.stats.meta.frames, "111505");
+    assert.equal(ds.stats.meta.can_error_frames, "3");
+    assert.equal(ds.sensorSeqGaps, 0);
+    const errs8 = ds.events.filter((e) => e.type === "error_code" && e.code === 8);
+    assert.equal(errs8.length, 3, JSON.stringify(errs8));
+    for (const [got, want] of [[errs8[0].tStart, 137.80], [errs8[1].tStart, 208.80], [errs8[2].tStart, 213.01], [errs8[2].tEnd, 309.10]])
+        assert.ok(Math.abs(got - want) < 0.05, `${got} != ${want}`);
+    // During the long error-8 stretches the motor draws no current at all.
+    for (const e of [errs8[0], errs8[2]]) {
+        const cur = ds.series.current_controller_a.points.filter((p) => p.t >= e.tStart && p.t <= e.tEnd);
+        assert.ok(cur.length > 100 && cur.every((p) => p.v === 0), `current during ${e.tStart}`);
+    }
+    // One-frame startup transient at state 20, kept as a generic warning.
+    assert.ok(ds.events.some((e) => e.type === "controller_state" && e.title.includes("20")));
 });
 
 test("parses Android can-trace format, ignoring TX lines", () => {

@@ -122,6 +122,14 @@
     </table></div>
   </section>
 
+  <section id="metaSection" hidden>
+    <h2>Capture info (from the log’s `#` header/footer)</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Key</th><th>Value</th></tr></thead>
+      <tbody id="metaBody"></tbody>
+    </table></div>
+  </section>
+
   <section id="statsSection" hidden>
     <h2>Series statistics (whole log)</h2>
     <div class="table-wrap"><table>
@@ -153,9 +161,13 @@
           controller/motor temperatures from a capture. Capture them with
           <code>node sniffer-cli.js --include-controller-realtime</code>, or move
           <code>82F83200</code>/<code>82F83201</code> to the OFF list in the web UI sniffer tab.</li>
-      <li>Error codes (<code>60/07</code>) only appear on the bus when something reads them;
-          a listen-only sniff may contain none even if the display showed an error.
-          Absence here is not proof that no error occurred.</li>
+      <li>Errors appear two ways: as <code>60/07</code> ASCII-pair reports (only when
+          something polls them — absence here is not proof no error occurred), and
+          broadcast directly in the controller-state byte of <code>82FF1200</code>
+          (<code>12/00</code>): healthy captures are always 0, while a non-zero value
+          matching a known code (e.g. 8 = Hall sensor error) is decoded as that error.
+          In the unhealthy error-08 capture the state byte is 8 for 54 s + 96 s while
+          motor current is exactly 0.00 A, even though the rider keeps pedalling.</li>
       <li><code>82F83000</code> (controller <code>30/00</code>) byte0 increments by 1 every
           ~10 s in both example logs while real temperatures stay flat — a tick/uptime
           counter, charted raw in the Display panel, <b>not</b> a temperature.</li>
@@ -579,10 +591,18 @@ function buildWarningsAndSummary(fileName) {
         warns.push("No battery-state frames (<code>34/01</code>) — no battery temperature/voltage/current from the BMS in this log.");
     if (f.hasCtrl3000)
         warns.push("Controller <code>30/00</code> (<code>82F83000</code>) byte0 is charted raw in the Display panel. It increments by 1 every ~10 s in both example logs (36→38; 2→50 over 501 s) while real temperatures from <code>32/01</code> stay flat — a tick/uptime counter, not a temperature.");
-    if (!f.hasErrorReports)
-        warns.push("No error-code frames (<code>60/07</code>) at all. Error codes are only on the bus when read (e.g. the app’s Controller/Display tabs poll <code>6007</code>); a passive sniff can miss errors the display showed.");
-    else if (!f.hasErrorCodes)
+    if (f.hasErrorCodes) {
+        const codes = [...new Set(ds.events.filter((e) => e.type === "error_code").map((e) => e.code))].sort((a, b) => a - b);
+        const via = f.hasStateErrors ? " (broadcast in controller-state <code>12/00</code> frames)" : "";
+        warns.push(`<b>Error code(s) present: ${codes.map((c) => `${c}${P.ERROR_DESCRIPTIONS[String(c)] ? " — " + P.ERROR_DESCRIPTIONS[String(c)] : ""}`).join("; ")}</b>${via}. See the Error codes panel and Events table.`);
+    }
+    if (!f.hasErrorReports && !f.hasStateErrors)
+        warns.push("No error-code frames (<code>60/07</code>) at all, and the controller-state byte stayed 0. <code>60/07</code> reports only appear when something polls them; a passive sniff can miss errors the display showed.");
+    else if (!f.hasErrorCodes && f.hasErrorReports)
         warns.push(`${ds.errorReports.length} error-code report(s) present, all clear (00).`);
+    const metaCanErr = parseInt(st.meta?.can_error_frames, 10);
+    if (metaCanErr > 0)
+        warns.push(`Capture footer reports <b>${metaCanErr} CAN error frame(s)</b> at adapter level (not logged as packets) — see Capture info below.`);
     if (st.outOfOrderLines)
         warns.push(`${st.outOfOrderLines} log line(s) were out of chronological order (repeat summaries flushed at shutdown) — frames were sorted by timestamp; repeated-run points sit at the END of their run.`);
 
@@ -614,6 +634,23 @@ function buildEvents() {
         btn.onclick = () => showAround(e.tStart, e.tEnd);
         td.appendChild(btn);
         tr.appendChild(td);
+        body.appendChild(tr);
+    }
+}
+
+function buildMeta() {
+    const body = $("metaBody");
+    body.innerHTML = "";
+    const meta = ds.stats.meta || {};
+    const keys = Object.keys(meta);
+    $("metaSection").hidden = !keys.length;
+    for (const k of keys) {
+        const tr = document.createElement("tr");
+        const tdK = document.createElement("td");
+        tdK.textContent = k;
+        const tdV = document.createElement("td");
+        tdV.textContent = meta[k];
+        tr.append(tdK, tdV);
         body.appendChild(tr);
     }
 }
@@ -788,6 +825,7 @@ function loadText(text, name) {
     buildWarningsAndSummary(name);
     buildPanels();
     buildEvents();
+    buildMeta();
     buildStats();
     view = { start: 0, end: Math.max(ds.stats.durationS, 0.05) };
     cursorT = 0;

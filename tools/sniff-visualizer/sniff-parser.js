@@ -118,6 +118,7 @@
 
     function parseSniffLog(text) {
         const frames = [];
+        const meta = {}; // "# key: value" header/footer lines (android-sniffer captures)
         let totalLines = 0;
         let unparsedLines = 0;
         let outOfOrderLines = 0;
@@ -128,6 +129,12 @@
             if (!line.trim())
                 continue;
             totalLines++;
+            if (line.startsWith("#")) {
+                const mm = /^#\s*([^:]+):\s*(.*)$/.exec(line);
+                if (mm)
+                    meta[mm[1].trim()] = mm[2].trim();
+                continue;
+            }
             let tsUs, idHexRaw, dlcRaw, dataHex, repeat = 1, format = "sniffer", dir = "RX";
             const m = LINE_RE.exec(line);
             if (m) {
@@ -190,6 +197,7 @@
                 snifferFrames: frames.filter((f) => f.format === "sniffer").length,
                 traceFrames: frames.filter((f) => f.format === "can-trace").length,
                 txFrames: frames.filter((f) => f.dir === "TX").length,
+                meta,
             },
         };
     }
@@ -488,33 +496,49 @@
         for (const code of [...openErrors.keys()])
             closeError(code, openErrors.get(code) ? errorReports[errorReports.length - 1].t : stats.durationS);
 
-        // Non-zero controller-state intervals.
+        // Non-zero controller-state intervals. The 12/00 state byte doubles as
+        // the broadcast error code: healthy captures are always 0, and in
+        // logs/unhealthy_error08_recovers.txt the display showed error 08
+        // exactly while the byte was 8 (motor current 0 A throughout, even
+        // though the rider kept pedalling/coasting). No 60/07 frames occur in
+        // any of the healthy/unhealthy Android captures. Values with a known
+        // error description therefore become error_code events; other
+        // non-zero values stay generic controller_state warnings.
         {
             let open = null;
-            const pts = series.controller_state.points;
-            for (const p of pts) {
-                if (p.v !== 0 && !open)
-                    open = { tStart: p.t, values: new Set([p.v]), lastT: p.t };
-                else if (p.v !== 0 && open) {
-                    open.values.add(p.v);
-                    open.lastT = p.t;
-                } else if (p.v === 0 && open) {
+            const closeState = () => {
+                if (!open)
+                    return;
+                const desc = ERROR_DESCRIPTIONS[String(open.value)];
+                if (desc) {
+                    events.push({
+                        type: "error_code", severity: "error", code: open.value, viaState: true,
+                        tStart: open.tStart, tEnd: open.lastT,
+                        title: `Error ${open.value} — ${desc}`,
+                        detail: `broadcast as controller state byte in 82FF1200 (12/00) frames (${open.count} logged frame(s)); no 60/07 report needed`,
+                    });
+                } else {
                     events.push({
                         type: "controller_state", severity: "warn",
                         tStart: open.tStart, tEnd: open.lastT,
-                        title: `Controller state ${[...open.values].join(", ")}`,
-                        detail: "non-zero state_number in 12/00 frames (meaning not decoded by this tool)",
+                        title: `Controller state ${open.value}`,
+                        detail: `non-zero state_number in ${open.count} 12/00 frame(s); not a known error code in the descriptions table`,
                     });
-                    open = null;
+                }
+                open = null;
+            };
+            for (const p of series.controller_state.points) {
+                if (p.v === 0) {
+                    closeState();
+                } else if (open && open.value === p.v) {
+                    open.lastT = p.t;
+                    open.count++;
+                } else {
+                    closeState();
+                    open = { value: p.v, tStart: p.t, lastT: p.t, count: 1 };
                 }
             }
-            if (open)
-                events.push({
-                    type: "controller_state", severity: "warn",
-                    tStart: open.tStart, tEnd: open.lastT,
-                    title: `Controller state ${[...open.values].join(", ")}`,
-                    detail: "non-zero state_number in 12/00 frames (meaning not decoded by this tool)",
-                });
+            closeState();
         }
 
         // Invalid (0xFF) temperatures, summarised per temperature series.
@@ -594,7 +618,8 @@
                     .some((k) => series[k].points.length > 0),
                 hasCtrl3000: series.temp_ctrl3000_raw.points.length > 0,
                 hasErrorReports: errorReports.length > 0,
-                hasErrorCodes: errorReports.some((r) => r.codes.length > 0),
+                hasStateErrors: events.some((e) => e.viaState),
+                hasErrorCodes: errorReports.some((r) => r.codes.length > 0) || events.some((e) => e.type === "error_code"),
                 hasDisplayRealtime: series.assist_code_raw.points.length > 0,
             },
         };

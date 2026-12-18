@@ -9,8 +9,12 @@ excluded from decoding). Especially:
 - torque-sensor value as reported by the sensor itself (`31/00`, LE16 mV)
   **and** as reported by the controller (realtime0 `32/00`, bytes 4–5), plus
   their difference;
-- error codes (`60/07` ASCII pairs, e.g. `25` torque signal fault, `08` hall
-  sensor error) as shaded intervals, an error-strip chart and an events table;
+- error codes as shaded intervals, an error-strip chart and an events table —
+  from both `60/07` ASCII-pair reports (e.g. `25` torque signal fault) and the
+  controller-state byte of `82FF1200` frames (`12/00`), which broadcasts the
+  numeric error code directly (e.g. `08` hall sensor error; healthy captures
+  stay at 0, and in the unhealthy error-08 capture motor current is exactly
+  0.00 A throughout each error stretch while the rider keeps pedalling);
 - temperatures: controller & motor (realtime1 `32/01`, byte−40, `0xFF` =
   invalid) and battery (`34/01`, byte−40);
 - cadence (both sources), speed, controller/battery voltage & current,
@@ -45,10 +49,14 @@ node sniffer-cli.js --include-controller-realtime
 or, in the web UI sniffer tab, move `82F83200` and `82F83201` to the OFF list
 before starting. Expect a much larger log.
 
-Error codes (`60/07`) only appear on the bus when something reads them (the
-app's Controller/Display tabs poll `6007` on demand; the display may or may
-not poll during a ride). A listen-only sniff containing no `60/07` frames does
-not prove no error occurred.
+Error codes appear two ways. `60/07` ASCII-pair reports only appear when
+something reads them (the app's Controller/Display tabs poll `6007` on
+demand), so their absence proves nothing. But the controller also broadcasts
+the numeric code in the state byte of `82FF1200` (`12/00`) frames — healthy
+captures are always 0 there, so a non-zero known code (e.g. 8) is decoded as
+that error. `# key: value` header/footer metadata from android-sniffer
+captures (frame counts, CAN error frames, adapter info) is shown in a
+Capture info table instead of being discarded.
 
 ## Caveats
 
